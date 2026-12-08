@@ -5,4 +5,4 @@
 [submodule "subprojects/uvpn"]
 	path = subprojects/uvpn
 	url = https://github.com/lestisoftware/uvpn.git
-	branch = windows
+	branch = peer-servers
