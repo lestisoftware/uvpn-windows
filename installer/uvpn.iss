@@ -1,0 +1,127 @@
+; uvpn-windows installer (Inno Setup 6).
+;
+;   iscc /DAppVersion=0.1.0 /DBuildDir=..\build installer\uvpn.iss
+;
+; (/DSignTool for a signed release: see SignTool below.)
+;
+; It copies the executables and the driver package, then runs
+; `uvpn-service --install`, which installs the driver, creates the adapter
+; and registers and starts the service; uninstall runs --uninstall.
+
+#ifndef AppVersion
+  #define AppVersion "0.1.0"
+#endif
+#ifndef BuildDir
+  #define BuildDir "..\build"
+#endif
+#ifndef OutputName
+  #define OutputName "uvpn-" + AppVersion + "-setup"
+#endif
+#define DriverDir "..\driver\ovpn-dco"
+
+[Setup]
+AppId={{6F1B8F2C-5C4E-4E7A-9D0B-2A7C3E9F41D6}
+AppName=uvpn
+AppVersion={#AppVersion}
+AppPublisher=OpenVPN Inc.
+VersionInfoCompany=OpenVPN Inc.
+VersionInfoCopyright=Copyright (C) 2026 OpenVPN Inc.
+VersionInfoProductName=uvpn
+VersionInfoVersion={#AppVersion}
+AppPublisherURL=https://github.com/lestisoftware/uvpn-windows
+DefaultDirName={autopf}\uvpn
+DisableProgramGroupPage=yes
+DisableDirPage=auto
+PrivilegesRequired=admin
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0
+OutputDir=output
+OutputBaseFilename={#OutputName}
+SetupIconFile=..\gui\icons\connected.ico
+UninstallDisplayIcon={app}\uvpn-gui.exe
+WizardStyle=modern
+CloseApplications=yes
+; A signed release: iscc /DSignTool=NAME /SNAME="command $f" signs the
+; uninstaller as it is made, and setup.exe at the end.  The executables it
+; packs must be signed already (BuildDir).
+#ifdef SignTool
+SignTool={#SignTool}
+SignedUninstaller=yes
+#endif
+
+[Tasks]
+Name: autostart; Description: "Start uvpn when signing in"
+
+[Files]
+Source: "{#BuildDir}\uvpn-service.exe";          DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\gui\uvpn-gui.exe";          DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\subprojects\uvpn\uvpn.exe"; DestDir: "{app}"; Flags: ignoreversion
+; the driver build for this Windows (driver/README.md)
+Source: "{#DriverDir}\win11\ovpn-dco.*"; DestDir: "{app}\driver"; Check: IsWin11;   Flags: ignoreversion
+Source: "{#DriverDir}\win10\ovpn-dco.*"; DestDir: "{app}\driver"; Check: not IsWin11;   Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\uvpn"; Filename: "{app}\uvpn-gui.exe"
+
+[Registry]
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; \
+  ValueName: "uvpn"; ValueData: """{app}\uvpn-gui.exe"" --tray"; \
+  Flags: uninsdeletevalue; Tasks: autostart
+
+[Run]
+Filename: "{app}\uvpn-gui.exe"; Description: "Start uvpn"; \
+  Flags: postinstall nowait skipifsilent runasoriginaluser
+
+[UninstallRun]
+Filename: "{sys}\taskkill.exe"; Parameters: "/f /im uvpn-gui.exe"; \
+  Flags: runhidden; RunOnceId: "StopGui"
+Filename: "{app}\uvpn-service.exe"; Parameters: "--uninstall"; \
+  Flags: runhidden waituntilterminated; RunOnceId: "Uninstall"
+
+[Code]
+var
+  GuiWasRunning: Boolean;
+
+// Windows 11 and Server 2025 are build 22000 and later
+function IsWin11: Boolean;
+begin
+  Result := (GetWindowsVersion and $FFFF) >= 22000;
+end;
+
+// An upgrade replaces files the running service, uvpn and the GUI hold open.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  // taskkill succeeds only if there was a GUI to close
+  GuiWasRunning := Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im uvpn-gui.exe', '',
+                        SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop uvpn', '', SW_HIDE,
+       ewWaitUntilTerminated, Code);
+  // sc returns before the service is gone; its stop takes up to ~20s
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+       '-NoProfile -Command "(Get-Service uvpn -EA 0).WaitForStatus(''Stopped'', ''00:00:30'')"',
+       '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Result := '';
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Code: Integer;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    WizardForm.StatusLabel.Caption := 'Installing the driver and the uvpn service...';
+    if not Exec(ExpandConstant('{app}\uvpn-service.exe'), '--install', '',
+                SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+      SuppressibleMsgBox('Installing the uvpn driver and service failed (code ' +
+        IntToStr(Code) + '). Run "' + ExpandConstant('{app}\uvpn-service.exe') +
+        ' --install" from an administrator prompt to see why.',
+        mbError, MB_OK, IDOK);
+    // the GUI we closed comes back; a fresh install offers to start it
+    if GuiWasRunning and not WizardSilent then
+      ExecAsOriginalUser(ExpandConstant('{app}\uvpn-gui.exe'), '--tray', '', SW_SHOWNORMAL,
+                         ewNoWait, Code);
+  end;
+end;

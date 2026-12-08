@@ -1,0 +1,122 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}\vcpkg-root
+      VCPKG_INSTALLED: ${{ github.workspace }}\vcpkg-installed
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0 # uvpn stamps `git describe` into its binary
+
+      # Our own vcpkg checkout, pinned in .github/vcpkg-commit, so the
+      # cached OpenSSL build stays valid until we move the pin.
+      - name: Read the vcpkg pin
+        id: vcpkg
+        shell: pwsh
+        run: |
+          "commit=$((Get-Content .github/vcpkg-commit).Trim())" >> $env:GITHUB_OUTPUT
+
+      - name: Cache vcpkg packages
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: vcpkg-installed
+          key: vcpkg-${{ steps.vcpkg.outputs.commit }}-openssl-x64-windows-static-pkgconf
+
+      - name: Build OpenSSL (static) and pkgconf with vcpkg
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          git clone https://github.com/microsoft/vcpkg $env:VCPKG_ROOT
+          git -C $env:VCPKG_ROOT checkout ${{ steps.vcpkg.outputs.commit }}
+          & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+          & "$env:VCPKG_ROOT\vcpkg.exe" install --x-install-root=$env:VCPKG_INSTALLED `
+            openssl:x64-windows-static pkgconf:x64-windows
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install meson and ninja
+        run: pip install meson==1.12.1 ninja
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $env:PKG_CONFIG = "$env:VCPKG_INSTALLED\x64-windows\tools\pkgconf\pkgconf.exe"
+          meson setup build --vsenv `
+            --pkg-config-path "$env:VCPKG_INSTALLED\x64-windows-static\lib\pkgconfig"
+
+      - name: Build
+        run: meson compile -C build
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      # The version is meson.build's.  A tag must name it, and its installer
+      # is uvpn-VERSION-setup.exe; any other build adds the commit.
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path meson.build -Pattern "version\s*:\s*'([^']+)'").Matches[0].Groups[1].Value
+          if ("${{ github.ref_type }}" -eq "tag") {
+            if ("${{ github.ref_name }}" -ne $version) {
+              Write-Error "tag ${{ github.ref_name }} is not meson.build's version $version"
+              exit 1
+            }
+            $name = "uvpn-$version-setup"
+          } else {
+            $name = "uvpn-$version-" + "${{ github.sha }}".Substring(0, 8) + "-setup"
+          }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q `
+            /DAppVersion=$version /DOutputName=$name installer\uvpn.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uvpn-setup
+          path: installer/output/*.exe
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uvpn-binaries
+          path: |
+            build/uvpn-service.exe
+            build/gui/uvpn-gui.exe
+            build/subprojects/uvpn/uvpn.exe
+          if-no-files-found: error
+
+  # A tag makes a draft release with the installer, to be checked (and the
+  # installer signed) before it is published.
+  release:
+    needs: windows
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: uvpn-setup
+          path: dist
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.exe --repo "$GITHUB_REPOSITORY" \
+            --draft --title "uvpn $GITHUB_REF_NAME" --verify-tag --generate-notes

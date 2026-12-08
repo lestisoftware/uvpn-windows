@@ -1,4 +1,5 @@
 build*/
 *.user
 .vs/
+installer/output/
 subprojects/.wraplock
