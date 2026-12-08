@@ -411,14 +411,19 @@ Msg Helper::handle(const Msg &req)
 				throw Fail{"EINVAL", "bad remote"};
 			if (r.has("proto") && r.str("proto") != "udp" && r.str("proto") != "tcp")
 				throw Fail{"EINVAL", "bad proto"};
+			SOCKADDR_INET peer_addr = {};
 			if (r.has("addr"))
-				r.addr("addr");
+				peer_addr = r.addr("addr");
 			if (r.has("vpn4") && r.addr("vpn4").si_family != AF_INET)
 				throw Fail{"EINVAL", "bad vpn4"};
 			if (r.has("vpn6") && r.addr("vpn6").si_family != AF_INET6)
 				throw Fail{"EINVAL", "bad vpn6"};
 			if (r.has("retry"))
 				r.num("retry", 0, 86400);
+			// keep the tunnel from carrying itself (a route to the
+			// server's own network)
+			if (r.has("addr") && !special(peer_addr))
+				net_.server_seen(peer_addr);
 			notice_(req);
 		} else {
 			throw Fail{"EINVAL", "unknown op '" + op + "'"};

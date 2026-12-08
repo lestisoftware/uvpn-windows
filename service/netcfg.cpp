@@ -71,6 +71,33 @@ bool same_addr(const SOCKADDR_INET &a, const SOCKADDR_INET &b)
 	return !memcmp(&a.Ipv6.sin6_addr, &b.Ipv6.sin6_addr, sizeof(a.Ipv6.sin6_addr));
 }
 
+// Is @a in @net/@prefix?
+bool covers(const SOCKADDR_INET &net, int prefix, const SOCKADDR_INET &a)
+{
+	if (net.si_family != a.si_family)
+		return false;
+	const BYTE *n, *x;
+	int bits;
+	if (a.si_family == AF_INET) {
+		n = (const BYTE *)&net.Ipv4.sin_addr;
+		x = (const BYTE *)&a.Ipv4.sin_addr;
+		bits = 32;
+	} else {
+		n = (const BYTE *)&net.Ipv6.sin6_addr;
+		x = (const BYTE *)&a.Ipv6.sin6_addr;
+		bits = 128;
+	}
+	if (prefix < 0 || prefix > bits)
+		return false;
+	int full = prefix / 8, rest = prefix % 8;
+	if (memcmp(n, x, full))
+		return false;
+	if (!rest)
+		return true;
+	BYTE mask = (BYTE)(0xff << (8 - rest));
+	return (n[full] & mask) == (x[full] & mask);
+}
+
 bool nrpt_gpo()
 {
 	HKEY k;
@@ -249,6 +276,7 @@ void NetConfig::end()
 		flush(luid_); // our routes and addresses
 	routes_.clear();
 	addrs_.clear();
+	servers_.clear();
 	have_luid_ = false;
 }
 
@@ -320,10 +348,38 @@ DWORD NetConfig::route_add(const SOCKADDR_INET &dst, int prefix, const SOCKADDR_
 		row.NextHop.si_family = dst.si_family; // on-link
 	row.Protocol = MIB_IPPROTO_NETMGMT;
 	row.Metric = metric; // on top of the interface metric
+	// a server in it stays outside the tunnel (the route to a server's
+	// own network): else the tunnel would carry itself
+	for (auto &s : servers_)
+		if (covers(dst, prefix, s))
+			bypass_add(s);
 	DWORD err = CreateIpForwardEntry2(&row);
 	if (err == NO_ERROR)
 		routes_.push_back({row});
 	return err;
+}
+
+void NetConfig::server_seen(const SOCKADDR_INET &a)
+{
+	for (auto &s : servers_)
+		if (same_addr(s, a))
+			return;
+	if (servers_.size() >= 64)
+		return;
+	servers_.push_back(a);
+	keep_servers_out();
+}
+
+// A host route outside the tunnel for each server a route of ours covers.
+void NetConfig::keep_servers_out()
+{
+	for (auto &s : servers_)
+		for (auto &r : routes_)
+			if (covers(r.row.DestinationPrefix.Prefix, r.row.DestinationPrefix.PrefixLength,
+				   s)) {
+				bypass_add(s);
+				break;
+			}
 }
 
 bool NetConfig::has_route(const SOCKADDR_INET &dst, int prefix) const
@@ -418,21 +474,56 @@ void NetConfig::redirect_off()
 		     " traffic no longer goes through the tunnel");
 	}
 	bypass_del_all();
+	keep_servers_out(); // the ones our other routes still need
 }
 
-// A host route to @remote via the path it has now, outside the tunnel.
+// The best route to @remote that does not use our adapter: the longest
+// prefix on a connected interface, then the lowest metric.
+bool NetConfig::route_outside(const SOCKADDR_INET &remote, MIB_IPFORWARD_ROW2 *best) const
+{
+	MIB_IPFORWARD_TABLE2 *t;
+	if (GetIpForwardTable2(remote.si_family, &t) != NO_ERROR)
+		return false;
+	bool found = false;
+	ULONG best_metric = 0;
+	for (ULONG i = 0; i < t->NumEntries; i++) {
+		const MIB_IPFORWARD_ROW2 &r = t->Table[i];
+		if (r.InterfaceLuid.Value == luid_.Value || r.Loopback ||
+		    !covers(r.DestinationPrefix.Prefix, r.DestinationPrefix.PrefixLength, remote))
+			continue;
+		MIB_IPINTERFACE_ROW ifr;
+		InitializeIpInterfaceEntry(&ifr);
+		ifr.Family = remote.si_family;
+		ifr.InterfaceLuid = r.InterfaceLuid;
+		if (GetIpInterfaceEntry(&ifr) != NO_ERROR || !ifr.Connected)
+			continue;
+		ULONG metric = r.Metric + ifr.Metric;
+		if (!found || r.DestinationPrefix.PrefixLength > best->DestinationPrefix.PrefixLength ||
+		    (r.DestinationPrefix.PrefixLength == best->DestinationPrefix.PrefixLength &&
+		     metric < best_metric)) {
+			*best = r;
+			best_metric = metric;
+			found = true;
+		}
+	}
+	FreeMibTable(t);
+	return found;
+}
+
+// A host route to @remote via the path it has outside the tunnel.
 DWORD NetConfig::bypass_add(const SOCKADDR_INET &remote)
 {
+	for (auto &b : bypass_)
+		if (same_addr(b.DestinationPrefix.Prefix, remote))
+			return NO_ERROR; // done already
 	MIB_IPFORWARD_ROW2 best;
-	SOCKADDR_INET src;
-	DWORD err = GetBestRoute2(nullptr, 0, nullptr, &remote, 0, &best, &src);
-	if (err != NO_ERROR) {
-		log_("uvpn-service: no route to server " + addr_str(remote) + ": " +
-		     util::win_error(err));
-		return err;
+	if (!route_outside(remote, &best)) {
+		log_("uvpn-service: no route to server " + addr_str(remote) +
+		     " outside the tunnel");
+		return ERROR_NETWORK_UNREACHABLE;
 	}
-	if (best.InterfaceLuid.Value == luid_.Value)
-		return NO_ERROR; // already through the tunnel: nothing to keep out
+	if (best.DestinationPrefix.PrefixLength == (remote.si_family == AF_INET6 ? 128 : 32))
+		return NO_ERROR; // a host route there already: not ours, leave it
 	MIB_IPFORWARD_ROW2 row;
 	InitializeIpForwardEntry(&row);
 	row.InterfaceLuid = best.InterfaceLuid;
@@ -441,7 +532,7 @@ DWORD NetConfig::bypass_add(const SOCKADDR_INET &remote)
 	row.NextHop = best.NextHop;
 	row.Protocol = MIB_IPPROTO_NETMGMT;
 	row.Metric = 0;
-	err = CreateIpForwardEntry2(&row);
+	DWORD err = CreateIpForwardEntry2(&row);
 	if (err == ERROR_OBJECT_ALREADY_EXISTS)
 		return NO_ERROR; // not ours: leave it alone
 	if (err != NO_ERROR) {

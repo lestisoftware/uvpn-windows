@@ -5,7 +5,9 @@
 //
 // redirect_on() adds a host route to each server through the path it has
 // now (so the tunnel does not carry itself), then 0.0.0.0/1 + 128.0.0.0/1
-// (::/1 + 8000::/1) on the adapter via the server's VPN address.
+// (::/1 + 8000::/1) on the adapter via the server's VPN address.  A pushed
+// route that covers a server (a server's own network) gets the same host
+// route.
 // dns_set() adds an NRPT rule sending the domains (all names if none) to
 // the servers.
 
@@ -53,6 +55,10 @@ public:
 	DWORD redirect_on(const std::vector<SOCKADDR_INET> &remotes, const SOCKADDR_INET gw[2],
 			  const bool fam[2]);
 	void redirect_off();
+	// uvpn connects to the server @a (notice-peer addr): a route through
+	// the tunnel that covers it, now or later, gets a host route to it
+	// outside the tunnel first, as redirect_on()'s do
+	void server_seen(const SOCKADDR_INET &a);
 	DWORD dns_set(const std::string &name, const std::vector<std::string> &servers,
 		      const std::vector<std::string> &domains);
 	bool dns_clear(const std::string &name);
@@ -76,6 +82,8 @@ private:
 
 	bool half_routes(int v6, const SOCKADDR_INET &gw, bool add);
 	DWORD bypass_add(const SOCKADDR_INET &remote);
+	bool route_outside(const SOCKADDR_INET &remote, MIB_IPFORWARD_ROW2 *best) const;
+	void keep_servers_out();
 	void bypass_del_all();
 	void bypass_save();
 
@@ -87,6 +95,7 @@ private:
 	bool redirect_[2] = {false, false};
 	SOCKADDR_INET redirect_gw_[2] = {};
 	std::vector<MIB_IPFORWARD_ROW2> bypass_;
+	std::vector<SOCKADDR_INET> servers_; // server_seen()
 	std::map<std::string, std::wstring> nrpt_; // name: the rule's key
 	int nrpt_seq_ = 0;
 };
