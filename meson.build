@@ -59,3 +59,4 @@ executable('uvpn-service',
                          cpp.find_library('iphlpapi'), cpp.find_library('ws2_32')],
   install             : true)
 
+subdir('gui')
