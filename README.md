@@ -4,7 +4,7 @@
 > Under active development and **not yet ready for production use**.
 
 [uvpn](https://github.com/clavenza/uvpn) packaged for Windows: a service that
-runs uvpn, a small tray GUI, and an MSI installer that also installs the
+runs uvpn, a small tray GUI, and an installer that also installs the
 [ovpn-dco-win](https://github.com/OpenVPN/ovpn-dco-win) driver.
 
 uvpn and [libdco](https://github.com/clavenza/libdco) stay portable and
@@ -19,61 +19,94 @@ Linux-first; everything Windows-only above them lives here.
 | `service/` | `uvpn-service.exe`: the Windows service, the only elevated part |
 | `gui/` | `uvpn-gui.exe`: tray app, runs as the user |
 | `common/` | the pipe protocol shared by the service and the GUI |
-| `installer/` | WiX MSI: driver, adapter, service, GUI |
-| `driver/` | which signed ovpn-dco-win package the MSI ships (version + hashes) |
+| `installer/` | Inno Setup installer: copies the files, runs `uvpn-service --install` |
+| `driver/` | the ovpn-dco-win package the installer ships (see its README) |
 
 ## Design
 
 ```
- user session                    LocalSystem
- +-----------+   named pipe    +---------------+  starts, stops,  +----------+
- | uvpn-gui  | <-------------> | uvpn-service  | ---------------> | uvpn.exe | x N
- +-----------+  \\.\pipe\uvpn  +---------------+  reads its log   +----------+
-                                                                     |
-                                                     libdco, IP Helper API
-                                                                     |
-                                                              ovpn-dco adapter
+ user session                    LocalSystem                      no privileges
+ +-----------+   named pipe    +---------------+  private channel  +----------+
+ | uvpn-gui  | <-------------> | uvpn-service  | <---------------> | uvpn.exe |
+ +-----------+  \\.\pipe\uvpn  +---------------+  + 3 handles      +----------+
+                                       |                                |
+                          IP Helper API, NRPT                ovpn-dco device handle
+                                       |                                |
+                                       +-------- ovpn-dco adapter ------+
 ```
 
-**Service** (`uvpn-service`). Runs as LocalSystem and owns everything that
-needs privileges:
+**Service** (`uvpn-service`). Runs as LocalSystem and is the only part with
+privileges. It is the privileged helper of uvpn's `docs/PRIVSEP.md`:
 
-- runs one `uvpn.exe` per connection, with that connection's config, on its
-  own ovpn-dco adapter (`dev` names it); creates adapters when more
-  connections run at once than adapters exist;
-- stops a connection cleanly, and reloads one, through a per-process named
-  event (uvpn has no `SIGHUP` on Windows);
-- reads each uvpn's log, keeps connection state, and forwards both to the GUI;
-- relays what uvpn asks of the user (username/password, challenge-response,
-  web login) to the GUI and the answers back;
-- keeps configs in `%ProgramData%\uvpn\config`, readable by the service and
-  administrators only.
+- runs one `uvpn.exe` at a time, for the connected profile, **without
+  privileges**: a restricted token (no privileges, SYSTEM and Administrators
+  for deny only, low integrity) on a window station and desktop of its own.
+  uvpn inherits three open handles and nothing else: its end of a private
+  channel (`--helper`), the profile (`--config-handle`) and the ovpn-dco
+  device of the adapter the installer created (`--dco-handle`). Several
+  servers go in one profile, as several `remote` lines or `<connection>`
+  blocks;
+- carries out what uvpn asks for over the channel, after checking it
+  (`service/helper.cpp`): addresses, MTU and routes on the adapter,
+  `redirect-gateway` as 0.0.0.0/1 + 128.0.0.0/1 (::/1 + 8000::/1) with a host
+  route keeping each server outside the tunnel, and DNS as one NRPT rule per
+  server (its domains, or all names). Only the session's adapter, never the
+  default route outside redirect, gateways only on the tunnel, limits on
+  everything. All of it is undone when uvpn exits, crashes or closes the
+  channel, and what a crashed service left when it starts again
+  (`service/netcfg.cpp`);
+- stops uvpn with `ev=shutdown` on the channel, and kills it if it does not
+  stop in time;
+- takes the connection state from uvpn's notices on the channel, and keeps
+  uvpn's output as the log (also written to `%ProgramData%\uvpn\uvpn.log`)
+  for the GUI. The log is for people only: the service never acts on it;
+- keeps profiles in `%ProgramData%\uvpn\config`, readable by the service and
+  administrators only (uvpn itself cannot open them). Any interactive user
+  may add one, so a profile must carry its key material inline: options
+  that make uvpn read a file (`ca`/`cert`/`key`/`tls-crypt`/`tls-crypt-v2
+  FILE`, `auth-user-pass FILE`, `config`) and the ones the service sets
+  (`helper`, `config-handle`, `dco-handle`) are refused; `dev tun` is
+  accepted, as uvpn runs on the service's adapter anyway, `dev tap` is not.
 
-**GUI** (`uvpn-gui`). A tray icon and one small window, no privileges:
-import a `.conf`/`.ovpn`, connect, disconnect, show state and the log, ask
-for credentials or a challenge answer, open the web-login URL.
+**GUI** (`uvpn-gui`). A tray icon and one window, no privileges: add and
+remove profiles, connect, disconnect, show the state and the log. Closing the
+window keeps the tray icon; `--tray` starts in the tray (autostart).
 
-**Pipe protocol** (`common/`). One named pipe, `\\.\pipe\uvpn`, its ACL
-granting the interactive user and administrators. Messages are
-length-prefixed UTF-8 lines of `key=value` fields; the protocol is
-versioned in its hello message.
+**Pipe protocol** (`common/proto.h`). One message-mode named pipe,
+`\.\pipe\uvpn`, its ACL granting interactive users and administrators. A
+client sends one request and reads one reply (`CallNamedPipe`); a message is
+UTF-8 `key=value` lines, then optionally an empty line and a body. `hello`
+returns the protocol version.
 
-**Installer** (`installer/`). A WiX MSI that installs the signed
-ovpn-dco-win driver package named in `driver/`, creates one adapter,
-installs and starts the service, and adds the GUI to the Start menu and to
-autostart.
+**Installer** (`installer/uvpn.iss`, Inno Setup). Copies the three
+executables and the driver package, then runs `uvpn-service --install`,
+which installs the driver, creates one adapter of its own and registers and
+starts the service. Uninstall runs `uvpn-service --uninstall`, which removes
+that adapter, and the driver package only if no other ovpn-dco adapter is
+left. The service also takes `--ctl status|connect NAME|disconnect|log|add
+FILE|remove NAME` for scripting and testing, and with the registry value
+`HKLM\SOFTWARE\uvpn\HelperTest=1` starts `uvpn-service --fake-uvpn` in uvpn's
+place: it reports what its token allows and sends the requests in the
+profile, for testing the helper without uvpn.
 
 ## Building
 
-Windows only, MSVC only (as libdco and uvpn). From a Developer Command
-Prompt, with OpenSSL 3.5 or later for Windows (e.g. vcpkg
-`openssl:x64-windows`) on the pkg-config path:
+Windows only, MSVC only (as libdco and uvpn). Everything links statically
+(CRT, libdco, OpenSSL), so the executables need no DLLs. With OpenSSL 3.5 or
+later from vcpkg (`openssl:x64-windows-static`) and its pkg-config
+(`pkgconf:x64-windows`), and Inno Setup 6 for the installer:
 
-```sh
+```bat
 git clone --recurse-submodules https://github.com/lestisoftware/uvpn-windows.git
-meson setup build --vsenv
-ninja -C build
+cd uvpn-windows
+set PKG_CONFIG=%VCPKG_ROOT%\installed\x64-windows\tools\pkgconf\pkgconf.exe
+meson setup build --vsenv --pkg-config-path %VCPKG_ROOT%\installed\x64-windows-static\lib\pkgconfig
+meson compile -C build
+iscc installer\uvpn.iss
 ```
+
+The installer lands in `installer\output`. CI (`.github/workflows/build.yml`)
+does the same, with vcpkg pinned to `.github/vcpkg-commit`.
 
 ## License
 
