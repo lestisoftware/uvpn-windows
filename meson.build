@@ -1,0 +1,61 @@
+project('uvpn-windows', 'c', 'cpp',
+  version         : '0.1.0',
+  meson_version   : '>=1.1',
+  default_options : [
+    'cpp_std=c++17',
+    'warning_level=2',
+    'b_ndebug=if-release',
+    'buildtype=release',
+    # one self-contained set of executables: static CRT, static libdco,
+    # static OpenSSL (vcpkg's x64-windows-static), so nothing else ships
+    'b_vscrt=static_from_buildtype',
+    'default_library=static',
+  ])
+
+if host_machine.system() != 'windows' or meson.get_compiler('cpp').get_id() != 'msvc'
+  error('uvpn-windows builds on Windows with MSVC (run meson with --vsenv)')
+endif
+
+# libdco does not declare a dependency object; make one for uvpn's
+# dependency('libdco').  It also carries the system libraries static OpenSSL
+# needs (its .pc lists them in Libs.private, which a shared lookup skips):
+# vcpkg's x64-windows-static has only static libcrypto/libssl, so uvpn's
+# dependency('libssl') links those.
+cc = meson.get_compiler('c')
+libdco_proj = subproject('libdco')
+meson.override_dependency('libdco', declare_dependency(
+  link_with           : libdco_proj.get_variable('libdco'),
+  include_directories : libdco_proj.get_variable('inc'),
+  dependencies        : libdco_proj.get_variable('deps') +
+                        [cc.find_library('crypt32'), cc.find_library('advapi32'),
+                         cc.find_library('user32')]))
+
+subproject('uvpn')
+
+cpp = meson.get_compiler('cpp')
+win_args = ['-DUNICODE', '-D_UNICODE', '-D_WIN32_WINNT=0x0A00', '-DWIN32_LEAN_AND_MEAN',
+            '-DNOMINMAX', '-D_CRT_SECURE_NO_WARNINGS']
+common_inc = include_directories('common')
+
+# common/version.h, for the executables' version resources (common/version.rc)
+ver = meson.project_version().split('.')
+configure_file(input : 'common/version.h.in', output : 'version.h',
+  configuration : {'MAJOR' : ver[0], 'MINOR' : ver[1], 'PATCH' : ver[2],
+                   'VERSION' : meson.project_version()})
+winmod = import('windows')
+rc_inc = [common_inc, include_directories('.')]
+service_res = winmod.compile_resources('service/uvpn-service.rc',
+  include_directories : rc_inc,
+  depend_files        : files('common/version.rc'))
+
+executable('uvpn-service',
+  'service/main.cpp', 'service/setup.cpp', 'service/netcfg.cpp',
+  'service/helper.cpp', service_res,
+  include_directories : common_inc,
+  cpp_args            : win_args,
+  dependencies        : [cpp.find_library('setupapi'), cpp.find_library('newdev'),
+                         cpp.find_library('cfgmgr32'), cpp.find_library('advapi32'),
+                         cpp.find_library('ole32'), cpp.find_library('shell32'),
+                         cpp.find_library('iphlpapi'), cpp.find_library('ws2_32')],
+  install             : true)
+

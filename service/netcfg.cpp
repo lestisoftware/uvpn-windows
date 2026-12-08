@@ -1,0 +1,565 @@
+// uvpn-service: addresses, routes, redirect-gateway and DNS (NRPT) for a
+// uvpn session; see netcfg.h.
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
+#include <objbase.h>
+
+#include <algorithm>
+#include <sstream>
+
+#include "netcfg.h"
+#include "setup.h"
+#include "util.h"
+
+using util::narrow;
+using util::widen;
+
+namespace {
+
+// NRPT: local rules, and the group policy ones, which replace the local
+// ones whenever the policy key exists.
+constexpr wchar_t NRPT_LOCAL[] =
+	L"SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters\\DnsPolicyConfig";
+constexpr wchar_t NRPT_GPO[] =
+	L"SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient\\DnsPolicyConfig";
+constexpr wchar_t NRPT_PREFIX[] = L"uvpn-";
+constexpr wchar_t REG_BYPASS[] = L"BypassRoutes";
+
+const char *const HALF[2][2] = {{"0.0.0.0", "128.0.0.0"}, {"::", "8000::"}};
+
+// The adapter's MTU for a session, as Linux's ovpn module sets it: 1500 less
+// the worst-case overhead (IPv6 40 + TCP 20 + OpenVPN 4 + packet id 4 +
+// tag 16 = 84), so tunnel packets need no IP fragmentation, which NATs and
+// some networks drop.  TCP inside the tunnel derives its MSS from it.
+// op=mtu from uvpn still overrides it.
+constexpr ULONG SESSION_MTU = 1416;
+
+bool parse_addr(const std::string &s, SOCKADDR_INET *a)
+{
+	memset(a, 0, sizeof(*a));
+	if (InetPtonA(AF_INET, s.c_str(), &a->Ipv4.sin_addr) == 1) {
+		a->si_family = AF_INET;
+		return true;
+	}
+	if (InetPtonA(AF_INET6, s.c_str(), &a->Ipv6.sin6_addr) == 1) {
+		a->si_family = AF_INET6;
+		return true;
+	}
+	return false;
+}
+
+std::string addr_str(const SOCKADDR_INET &a)
+{
+	char buf[INET6_ADDRSTRLEN] = "";
+	if (a.si_family == AF_INET)
+		inet_ntop(AF_INET, &a.Ipv4.sin_addr, buf, sizeof(buf));
+	else if (a.si_family == AF_INET6)
+		inet_ntop(AF_INET6, &a.Ipv6.sin6_addr, buf, sizeof(buf));
+	return buf;
+}
+
+bool same_addr(const SOCKADDR_INET &a, const SOCKADDR_INET &b)
+{
+	if (a.si_family != b.si_family)
+		return false;
+	if (a.si_family == AF_INET)
+		return a.Ipv4.sin_addr.s_addr == b.Ipv4.sin_addr.s_addr;
+	return !memcmp(&a.Ipv6.sin6_addr, &b.Ipv6.sin6_addr, sizeof(a.Ipv6.sin6_addr));
+}
+
+bool nrpt_gpo()
+{
+	HKEY k;
+	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, NRPT_GPO, 0, KEY_READ, &k) != ERROR_SUCCESS)
+		return false;
+	RegCloseKey(k);
+	return true;
+}
+
+// Tell the DNS client that the group policy rules changed, as OpenVPN's
+// interactive service does: publish WNF_GPOL_SYSTEM_CHANGES.  (A policy
+// refresh would re-apply the real policy instead, dropping our rules.)
+void gpo_changed()
+{
+	using publish_fn = LONG(NTAPI *)(INT64 state, INT64 type, INT64 buf, ULONG len,
+					 INT64 scope);
+	HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+	auto publish = ntdll ? (publish_fn)(void *)GetProcAddress(ntdll, "RtlPublishWnfStateData")
+			     : nullptr;
+	if (publish)
+		publish(0x0D891E2AA3BC0875, 0, 0, 0, 0);
+}
+
+// Make the DNS client re-read the rules.
+void nrpt_apply(bool gpo)
+{
+	if (gpo)
+		gpo_changed();
+	SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+	if (!scm)
+		return;
+	SC_HANDLE svc = OpenServiceW(scm, L"Dnscache", SERVICE_PAUSE_CONTINUE);
+	if (svc) {
+		SERVICE_STATUS st;
+		ControlService(svc, SERVICE_CONTROL_PARAMCHANGE, &st);
+		CloseServiceHandle(svc);
+	}
+	CloseServiceHandle(scm);
+}
+
+// Delete our rules under @base; true if there were any.
+bool nrpt_wipe(const wchar_t *base)
+{
+	HKEY k;
+	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, base, 0, KEY_READ | KEY_WRITE, &k) != ERROR_SUCCESS)
+		return false;
+	std::vector<std::wstring> ours;
+	wchar_t name[256];
+	for (DWORD i = 0;; i++) {
+		DWORD n = ARRAYSIZE(name);
+		if (RegEnumKeyExW(k, i, name, &n, nullptr, nullptr, nullptr, nullptr) !=
+		    ERROR_SUCCESS)
+			break;
+		if (!wcsncmp(name, NRPT_PREFIX, wcslen(NRPT_PREFIX)))
+			ours.push_back(name);
+	}
+	for (auto &n : ours)
+		RegDeleteTreeW(k, n.c_str());
+	RegCloseKey(k);
+	return !ours.empty();
+}
+
+bool guid_luid(const std::wstring &guid, NET_LUID *luid)
+{
+	GUID g;
+	return !guid.empty() && CLSIDFromString(guid.c_str(), &g) == NOERROR &&
+	       ConvertInterfaceGuidToLuid(&g, luid) == NO_ERROR;
+}
+
+// Remove the addresses and routes configured on the adapter @luid: only
+// one session at a time holds it, so anything there is stale (a crashed
+// run, or another VPN client that used the adapter).
+void flush(const NET_LUID &luid)
+{
+	MIB_IPFORWARD_TABLE2 *routes;
+	if (GetIpForwardTable2(AF_UNSPEC, &routes) == NO_ERROR) {
+		for (ULONG i = 0; i < routes->NumEntries; i++) {
+			MIB_IPFORWARD_ROW2 *r = &routes->Table[i];
+			if (r->InterfaceLuid.Value == luid.Value &&
+			    r->Protocol == MIB_IPPROTO_NETMGMT)
+				DeleteIpForwardEntry2(r);
+		}
+		FreeMibTable(routes);
+	}
+	MIB_UNICASTIPADDRESS_TABLE *addrs;
+	if (GetUnicastIpAddressTable(AF_UNSPEC, &addrs) == NO_ERROR) {
+		for (ULONG i = 0; i < addrs->NumEntries; i++) {
+			MIB_UNICASTIPADDRESS_ROW *a = &addrs->Table[i];
+			if (a->InterfaceLuid.Value == luid.Value &&
+			    a->PrefixOrigin == IpPrefixOriginManual)
+				DeleteUnicastIpAddressEntry(a);
+		}
+		FreeMibTable(addrs);
+	}
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------
+// Session
+
+void NetConfig::wipe_stale(const std::wstring &guid)
+{
+	bool any = nrpt_wipe(NRPT_LOCAL);
+	any |= nrpt_wipe(NRPT_GPO);
+	if (any) {
+		nrpt_apply(nrpt_gpo());
+		log_("uvpn-service: removed DNS rules left by an earlier run");
+	}
+
+	// bypass routes a crashed run left: "luid dst/len nexthop" each
+	wchar_t buf[8192];
+	DWORD len = sizeof(buf);
+	if (RegGetValueW(HKEY_LOCAL_MACHINE, setup::REG_KEY, REG_BYPASS, RRF_RT_REG_MULTI_SZ,
+			 nullptr, buf, &len) == ERROR_SUCCESS) {
+		for (const wchar_t *p = buf; *p; p += wcslen(p) + 1) {
+			std::istringstream in(narrow(p));
+			std::string luid, dst, hop;
+			in >> luid >> dst >> hop;
+			size_t slash = dst.find('/');
+			MIB_IPFORWARD_ROW2 row;
+			InitializeIpForwardEntry(&row);
+			row.InterfaceLuid.Value = strtoull(luid.c_str(), nullptr, 16);
+			row.DestinationPrefix.PrefixLength =
+				(UINT8)atoi(dst.c_str() + slash + 1);
+			if (slash == std::string::npos ||
+			    !parse_addr(dst.substr(0, slash), &row.DestinationPrefix.Prefix) ||
+			    !parse_addr(hop, &row.NextHop))
+				continue;
+			if (DeleteIpForwardEntry2(&row) == NO_ERROR)
+				log_("uvpn-service: removed route to " + dst +
+				     " left by an earlier run");
+		}
+	}
+	RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, setup::REG_KEY, REG_BYPASS);
+
+	NET_LUID luid;
+	if (guid_luid(guid, &luid))
+		flush(luid);
+}
+
+bool NetConfig::begin(const std::wstring &guid)
+{
+	end();
+	have_luid_ = guid_luid(guid, &luid_);
+	if (!have_luid_)
+		return false;
+	flush(luid_);
+
+	// earlier uvpn builds set the servers on the adapter; NRPT does it now
+	GUID g;
+	CLSIDFromString(guid.c_str(), &g);
+	for (int v6 = 0; v6 < 2; v6++) {
+		DNS_INTERFACE_SETTINGS s = {DNS_INTERFACE_SETTINGS_VERSION1};
+		s.Flags = DNS_SETTING_NAMESERVER | (v6 ? DNS_SETTING_IPV6 : 0);
+		s.NameServer = (PWSTR)L"";
+		SetInterfaceDnsSettings(g, &s);
+	}
+
+	if (DWORD err = set_mtu(SESSION_MTU))
+		log_("uvpn-service: failed: adapter MTU " + std::to_string(SESSION_MTU) + ": " +
+		     util::win_error(err));
+	return true;
+}
+
+void NetConfig::end()
+{
+	redirect_off();
+	std::vector<std::string> names;
+	for (auto &n : nrpt_)
+		names.push_back(n.first);
+	for (auto &n : names)
+		dns_clear(n);
+	bypass_del_all(); // anything a failed step left
+	if (have_luid_)
+		flush(luid_); // our routes and addresses
+	routes_.clear();
+	addrs_.clear();
+	have_luid_ = false;
+}
+
+// ---------------------------------------------------------------------
+// The adapter: MTU, addresses, routes
+
+DWORD NetConfig::set_mtu(ULONG mtu)
+{
+	DWORD ret = NO_ERROR;
+	for (int v6 = 0; v6 < 2; v6++) {
+		if (v6 && mtu < 1280)
+			continue; // IPv6 needs at least 1280
+		MIB_IPINTERFACE_ROW row;
+		InitializeIpInterfaceEntry(&row);
+		row.Family = v6 ? AF_INET6 : AF_INET;
+		row.InterfaceLuid = luid_;
+		DWORD err = GetIpInterfaceEntry(&row);
+		if (err == NO_ERROR) {
+			row.NlMtu = mtu;
+			row.SitePrefixLength = 0; // must be 0 for IPv4, ignored otherwise
+			err = SetIpInterfaceEntry(&row);
+		}
+		if (err != NO_ERROR && err != ERROR_NOT_FOUND && ret == NO_ERROR)
+			ret = err; // NOT_FOUND: the family is off on the adapter
+	}
+	return ret;
+}
+
+DWORD NetConfig::addr_add(const SOCKADDR_INET &a, int prefix)
+{
+	MIB_UNICASTIPADDRESS_ROW row;
+	InitializeUnicastIpAddressEntry(&row);
+	row.InterfaceLuid = luid_;
+	row.Address = a;
+	row.OnLinkPrefixLength = (UINT8)prefix;
+	DWORD err = CreateUnicastIpAddressEntry(&row);
+	if (err == NO_ERROR)
+		addrs_.push_back({a, prefix});
+	return err;
+}
+
+DWORD NetConfig::addr_del(const SOCKADDR_INET &a, int prefix)
+{
+	auto it = std::find_if(addrs_.begin(), addrs_.end(), [&](const Addr &x) {
+		return same_addr(x.a, a) && x.prefix == prefix;
+	});
+	if (it == addrs_.end())
+		return ERROR_NOT_FOUND;
+	MIB_UNICASTIPADDRESS_ROW row;
+	InitializeUnicastIpAddressEntry(&row);
+	row.InterfaceLuid = luid_;
+	row.Address = a;
+	DWORD err = DeleteUnicastIpAddressEntry(&row);
+	addrs_.erase(it);
+	return err == ERROR_NOT_FOUND ? NO_ERROR : err;
+}
+
+DWORD NetConfig::route_add(const SOCKADDR_INET &dst, int prefix, const SOCKADDR_INET *gw,
+			   ULONG metric)
+{
+	MIB_IPFORWARD_ROW2 row;
+	InitializeIpForwardEntry(&row);
+	row.InterfaceLuid = luid_;
+	row.DestinationPrefix.Prefix = dst;
+	row.DestinationPrefix.PrefixLength = (UINT8)prefix;
+	if (gw)
+		row.NextHop = *gw;
+	else
+		row.NextHop.si_family = dst.si_family; // on-link
+	row.Protocol = MIB_IPPROTO_NETMGMT;
+	row.Metric = metric; // on top of the interface metric
+	DWORD err = CreateIpForwardEntry2(&row);
+	if (err == NO_ERROR)
+		routes_.push_back({row});
+	return err;
+}
+
+bool NetConfig::has_route(const SOCKADDR_INET &dst, int prefix) const
+{
+	for (auto &r : routes_)
+		if (r.row.DestinationPrefix.PrefixLength == prefix &&
+		    same_addr(r.row.DestinationPrefix.Prefix, dst))
+			return true;
+	return false;
+}
+
+DWORD NetConfig::route_del(const SOCKADDR_INET &dst, int prefix)
+{
+	DWORD ret = ERROR_NOT_FOUND;
+	for (auto it = routes_.begin(); it != routes_.end();) {
+		if (it->row.DestinationPrefix.PrefixLength == prefix &&
+		    same_addr(it->row.DestinationPrefix.Prefix, dst)) {
+			DWORD err = DeleteIpForwardEntry2(&it->row);
+			ret = err == ERROR_NOT_FOUND ? NO_ERROR : err;
+			it = routes_.erase(it);
+		} else {
+			++it;
+		}
+	}
+	return ret;
+}
+
+// ---------------------------------------------------------------------
+// Redirect gateway
+
+bool NetConfig::half_routes(int v6, const SOCKADDR_INET &gw, bool add)
+{
+	for (int i = 0; i < 2; i++) {
+		MIB_IPFORWARD_ROW2 row;
+		InitializeIpForwardEntry(&row);
+		row.InterfaceLuid = luid_;
+		parse_addr(HALF[v6][i], &row.DestinationPrefix.Prefix);
+		row.DestinationPrefix.PrefixLength = 1;
+		row.NextHop = gw;
+		row.Protocol = MIB_IPPROTO_NETMGMT;
+		row.Metric = 0;
+		if (!add) {
+			DeleteIpForwardEntry2(&row);
+			continue;
+		}
+		DWORD err = CreateIpForwardEntry2(&row);
+		if (err != NO_ERROR && err != ERROR_OBJECT_ALREADY_EXISTS) {
+			log_("uvpn-service: failed: route " + std::string(HALF[v6][i]) + "/1 via " +
+			     addr_str(gw) + ": " + util::win_error(err));
+			if (i)
+				half_routes(v6, gw, false);
+			SetLastError(err);
+			return false;
+		}
+	}
+	return true;
+}
+
+DWORD NetConfig::redirect_on(const std::vector<SOCKADDR_INET> &remotes, const SOCKADDR_INET gw[2],
+			     const bool fam[2])
+{
+	redirect_off(); // again: a reconnect, or another server
+	// the servers first: the half routes would make the tunnel the best
+	// route to them
+	for (auto &r : remotes)
+		if (fam[r.si_family == AF_INET6])
+			bypass_add(r);
+	for (int v6 = 0; v6 < 2; v6++) {
+		if (!fam[v6])
+			continue;
+		if (!half_routes(v6, gw[v6], true)) {
+			DWORD err = GetLastError();
+			redirect_off();
+			return err ? err : ERROR_GEN_FAILURE;
+		}
+		redirect_[v6] = true;
+		redirect_gw_[v6] = gw[v6];
+		log_("uvpn-service: IPv" + std::string(v6 ? "6" : "4") +
+		     " traffic goes through the tunnel, via " + addr_str(gw[v6]));
+	}
+	return NO_ERROR;
+}
+
+void NetConfig::redirect_off()
+{
+	for (int v6 = 0; v6 < 2; v6++) {
+		if (!redirect_[v6])
+			continue;
+		half_routes(v6, redirect_gw_[v6], false);
+		redirect_[v6] = false;
+		log_("uvpn-service: IPv" + std::string(v6 ? "6" : "4") +
+		     " traffic no longer goes through the tunnel");
+	}
+	bypass_del_all();
+}
+
+// A host route to @remote via the path it has now, outside the tunnel.
+DWORD NetConfig::bypass_add(const SOCKADDR_INET &remote)
+{
+	MIB_IPFORWARD_ROW2 best;
+	SOCKADDR_INET src;
+	DWORD err = GetBestRoute2(nullptr, 0, nullptr, &remote, 0, &best, &src);
+	if (err != NO_ERROR) {
+		log_("uvpn-service: no route to server " + addr_str(remote) + ": " +
+		     util::win_error(err));
+		return err;
+	}
+	if (best.InterfaceLuid.Value == luid_.Value)
+		return NO_ERROR; // already through the tunnel: nothing to keep out
+	MIB_IPFORWARD_ROW2 row;
+	InitializeIpForwardEntry(&row);
+	row.InterfaceLuid = best.InterfaceLuid;
+	row.DestinationPrefix.Prefix = remote;
+	row.DestinationPrefix.PrefixLength = remote.si_family == AF_INET6 ? 128 : 32;
+	row.NextHop = best.NextHop;
+	row.Protocol = MIB_IPPROTO_NETMGMT;
+	row.Metric = 0;
+	err = CreateIpForwardEntry2(&row);
+	if (err == ERROR_OBJECT_ALREADY_EXISTS)
+		return NO_ERROR; // not ours: leave it alone
+	if (err != NO_ERROR) {
+		log_("uvpn-service: failed: route to server " + addr_str(remote) + ": " +
+		     util::win_error(err));
+		return err;
+	}
+	bypass_.push_back(row);
+	bypass_save();
+	std::string hop = addr_str(row.NextHop);
+	log_("uvpn-service: server " + addr_str(remote) + " stays outside the tunnel" +
+	     (hop.empty() || hop == "0.0.0.0" || hop == "::" ? "" : ", via " + hop));
+	return NO_ERROR;
+}
+
+void NetConfig::bypass_del_all()
+{
+	if (bypass_.empty())
+		return;
+	for (auto &r : bypass_)
+		DeleteIpForwardEntry2(&r);
+	bypass_.clear();
+	bypass_save();
+}
+
+// Record the bypass routes, so a crashed run's are removed at the next start.
+void NetConfig::bypass_save()
+{
+	if (bypass_.empty()) {
+		RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, setup::REG_KEY, REG_BYPASS);
+		return;
+	}
+	std::wstring multi;
+	for (auto &r : bypass_) {
+		char luid[32];
+		snprintf(luid, sizeof(luid), "%llx", (unsigned long long)r.InterfaceLuid.Value);
+		multi += widen(std::string(luid) + " " + addr_str(r.DestinationPrefix.Prefix) +
+			       "/" + std::to_string(r.DestinationPrefix.PrefixLength) + " " +
+			       addr_str(r.NextHop));
+		multi += L'\0';
+	}
+	multi += L'\0';
+	HKEY k;
+	if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, setup::REG_KEY, 0, nullptr, 0, KEY_SET_VALUE,
+			    nullptr, &k, nullptr) != ERROR_SUCCESS)
+		return;
+	RegSetValueExW(k, REG_BYPASS, 0, REG_MULTI_SZ, (const BYTE *)multi.data(),
+		       (DWORD)(multi.size() * sizeof(wchar_t)));
+	RegCloseKey(k);
+}
+
+// ---------------------------------------------------------------------
+// DNS: one NRPT rule per name (server)
+
+DWORD NetConfig::dns_set(const std::string &name, const std::vector<std::string> &servers,
+			 const std::vector<std::string> &domains)
+{
+	dns_clear(name); // replaced
+	std::wstring names; // REG_MULTI_SZ
+	if (domains.empty()) {
+		names = std::wstring(L".") + L'\0';
+	} else {
+		for (auto &d : domains) {
+			std::string n = d.front() == '.' ? d : "." + d;
+			if (n.size() > 1 && n.back() == '.')
+				n.pop_back();
+			names += widen(n) + L'\0';
+		}
+	}
+	names += L'\0';
+	std::wstring dns;
+	for (auto &a : servers) {
+		if (!dns.empty())
+			dns += L';';
+		dns += widen(a);
+	}
+
+	bool gpo = nrpt_gpo();
+	std::wstring key = std::wstring(gpo ? NRPT_GPO : NRPT_LOCAL) + L"\\" + NRPT_PREFIX +
+			   std::to_wstring(GetCurrentProcessId()) + L"-" +
+			   std::to_wstring(++nrpt_seq_);
+	HKEY k;
+	LSTATUS st = RegCreateKeyExW(HKEY_LOCAL_MACHINE, key.c_str(), 0, nullptr, 0,
+				     KEY_SET_VALUE, nullptr, &k, nullptr);
+	if (st != ERROR_SUCCESS) {
+		log_("uvpn-service: failed: DNS rule for " + name + ": " + util::win_error(st));
+		return st;
+	}
+	DWORD version = 2, options = 8; // 8: generic DNS servers
+	RegSetValueExW(k, L"Version", 0, REG_DWORD, (const BYTE *)&version, sizeof(version));
+	RegSetValueExW(k, L"ConfigOptions", 0, REG_DWORD, (const BYTE *)&options,
+		       sizeof(options));
+	RegSetValueExW(k, L"Name", 0, REG_MULTI_SZ, (const BYTE *)names.data(),
+		       (DWORD)(names.size() * sizeof(wchar_t)));
+	RegSetValueExW(k, L"GenericDNSServers", 0, REG_SZ, (const BYTE *)dns.c_str(),
+		       (DWORD)((dns.size() + 1) * sizeof(wchar_t)));
+	RegSetValueExW(k, L"IPSECCARestriction", 0, REG_SZ, (const BYTE *)L"", sizeof(wchar_t));
+	RegCloseKey(k);
+	nrpt_[name] = key;
+	nrpt_apply(gpo);
+	std::string doms;
+	for (auto &d : domains)
+		doms += (doms.empty() ? "" : ",") + d;
+	log_("uvpn-service: DNS " + narrow(dns) + " for " +
+	     (domains.empty() ? std::string("all names") : doms) +
+	     (gpo ? " (in the group policy rules, which are in force here)" : ""));
+	return NO_ERROR;
+}
+
+bool NetConfig::dns_clear(const std::string &name)
+{
+	auto it = nrpt_.find(name);
+	if (it == nrpt_.end())
+		return false;
+	RegDeleteTreeW(HKEY_LOCAL_MACHINE, it->second.c_str());
+	RegDeleteKeyW(HKEY_LOCAL_MACHINE, it->second.c_str());
+	nrpt_apply(it->second.rfind(NRPT_GPO, 0) == 0);
+	nrpt_.erase(it);
+	return true;
+}
+

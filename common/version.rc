@@ -1,0 +1,33 @@
+// The version resource of an executable: include it from its .rc after
+// defining FILE_DESC and ORIG_NAME.
+#include <winver.h>
+#include "version.h"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    UVPN_VER_MAJOR, UVPN_VER_MINOR, UVPN_VER_PATCH, 0
+ PRODUCTVERSION UVPN_VER_MAJOR, UVPN_VER_MINOR, UVPN_VER_PATCH, 0
+ FILEFLAGSMASK  VS_FFI_FILEFLAGSMASK
+ FILEFLAGS      0
+ FILEOS         VOS_NT_WINDOWS32
+ FILETYPE       VFT_APP
+ FILESUBTYPE    0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "OpenVPN Inc."
+            VALUE "FileDescription",  FILE_DESC
+            VALUE "FileVersion",      UVPN_VER_STR
+            VALUE "InternalName",     ORIG_NAME
+            VALUE "LegalCopyright",   "Copyright (C) 2026 OpenVPN Inc."
+            VALUE "OriginalFilename", ORIG_NAME
+            VALUE "ProductName",      "uvpn"
+            VALUE "ProductVersion",   UVPN_VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

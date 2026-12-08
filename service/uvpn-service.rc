@@ -1,0 +1,3 @@
+#define FILE_DESC "uvpn service"
+#define ORIG_NAME "uvpn-service.exe"
+#include "version.rc"
